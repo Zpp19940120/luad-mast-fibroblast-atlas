@@ -1,0 +1,57 @@
+if (!nzchar(Sys.getenv("LUAD_ROOT"))) stop("Set LUAD_ROOT or use pipeline.py")
+source('scripts/03_参考锁定与统计工具.R',encoding='UTF-8')
+ri=function(s){f=paste0("计算/",s,".bin");readBin(f,integer(),n=file.size(f)/4,size=4,endian='little')}
+m=fread("tables/GSE243013_CD8细胞清单.csv.gz")
+g=fread("inputs/GSE243013_genes.csv.gz")$geneSymbol
+raw=new("dgCMatrix",i=ri("gene"),x=as.numeric(ri("value")),p=ri("ptr"),Dim=as.integer(c(length(g),nrow(m))),Dimnames=list(g,m$cell))
+m[,ITGB1:=as.numeric(raw["ITGB1",])]
+m=m[umi>=1500 & (startsWith(state,"CD8T_Tem_")|state%in%c("CD8T_terminal_Tex_LAYN","CD8T_Tex_CXCL13"))]
+m[,tier:=fcase(startsWith(state,"CD8T_Tem_"),"Tem",grepl("CXCL13",state),"CXCL13",default="LAYN")]
+m[,group:=ifelse(response=="NMPR","NMPR","MPR+")]
+triplet=function(d){
+ setorder(d,umi,cell)
+ cols=c("Tem","CXCL13","LAYN")
+ ids=lapply(cols,function(k)which(d$tier==k))
+ sizes=lengths(ids);i=rep(1L,3);z=matrix(NA_integer_,nrow=min(sizes),ncol=3)
+ if(!min(sizes))return(NULL)
+ total=0L;depth=d$umi
+ while(all(i<=sizes)){
+ ix=c(ids[[1]][i[1]],ids[[2]][i[2]],ids[[3]][i[3]])
+ v=depth[ix]
+ if(max(v)<=min(v)*1.10+1e-10){total=total+1L;z[total,]=ix;i=i+1L}else{j=which.min(v);i[j]=i[j]+1L}
+ }
+ if(!total)return(NULL)
+ z=z[seq_len(total),,drop=FALSE]
+ data.table(Tem=d$cell[z[,1]],CXCL13=d$cell[z[,2]],LAYN=d$cell[z[,3]],u1=depth[z[,1]],u2=depth[z[,2]],u3=depth[z[,3]])
+}
+stats=list();data=list()
+for(status in c('detected','undetected')){
+ h=m[(ITGB1>0)==(status=='detected')]
+ tri=h[,triplet(.SD),pid]
+ cov=tri[,.(n=.N),pid];put(cov,paste0("E_三类覆盖_",status,".csv"))
+ tri=tri[pid%in%cov[n>=5,pid]]
+ stopifnot(!anyDuplicated(c(tri$Tem,tri$CXCL13,tri$LAYN)),max(tri[,pmax(u1,u2,u3)/pmin(u1,u2,u3)])<=1.10+1e-9)
+ put(tri,paste0("E_深度匹配三元组_",status,".csv.gz"))
+ comb=do.call(cbind,lapply(c("Tem","CXCL13","LAYN"),function(n){
+ mm=agg(raw[,tri[[n]]],tri$pid);colnames(mm)=paste0(colnames(mm),"_",n);mm
+ }))
+ outmat(comb,paste0("E_三类伪汇总_",status,".csv.gz"))
+ q=score(Elog(comb),labels)
+ q[,pid:=sub('_.*','',sample)];q[,tier:=sub('.*_','',sample)]
+ q[,group:=h$group[match(pid,h$pid)]]
+ q[,n:=cov$n[match(pid,cov$pid)]]
+ q[,status:=status];data[[status]]=q
+ cat(status,uniqueN(q$pid),nrow(tri),'triplets\n')
+ ss=rbindlist(lapply(unique(labels$program),function(j){
+ z=dcast(q,pid~tier,value.var=j)
+ r=rbindlist(list("CXCL13-Tem"=wil(z$CXCL13-z$Tem),"LAYN-CXCL13"=wil(z$LAYN-z$CXCL13),"LAYN-Tem"=wil(z$LAYN-z$Tem)),idcol="contrast")
+ r[,score:=j];r[,overall:=friedman.test(as.matrix(z[,.(Tem,CXCL13,LAYN)]))$p.value]
+ r
+ }))
+ ss[,status:=status];ss[,BH:=p.adjust(p,'BH'),score]
+ print(q[,.(med=median(CR),lo=min(CR),hi=max(CR),RA=median(RA),PD=median(PDnoncycling)),tier])
+ print(ss[score%in%c("CR","RA"),.(score,contrast,med,up,p,overall,BH)])
+ stats[[status]]=ss
+}
+put(rbindlist(data),'E_三亚群逐患者转录读数.csv')
+put(rbindlist(stats),'E_三亚群配对及Friedman检验.csv')

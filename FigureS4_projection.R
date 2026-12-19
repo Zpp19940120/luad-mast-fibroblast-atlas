@@ -1,0 +1,60 @@
+if (!nzchar(Sys.getenv("LUAD_ROOT"))) stop("Set LUAD_ROOT or use pipeline.py")
+library(data.table)
+library(Matrix)
+library(edgeR)
+library(limma)
+setDTthreads(4L)
+RhpcBLASctl::blas_set_num_threads(4)
+options(width=160,stringsAsFactors=FALSE,warn=1)
+set.seed(42)
+for(dir in c('tables','计算','checks','预览'))dir.create(dir,showWarnings=FALSE)
+root <- normalizePath(Sys.getenv("S4_PROJECT","../../.."),winslash="/")
+fig2 <- file.path(root,"results/Figure2/tables")
+fig3 <- file.path(root,"results/Figure3/tables")
+fig4 <- file.path(root,"results/Figure4/tables")
+f2tmp <- file.path(root,"analysis/Figure2/cache")
+f3tmp <- file.path(root,"analysis/Figure3/response/cache")
+ec14 <- fread(file.path(fig3,"I_14个ECM相关基因.csv"))$gene
+sets <- readRDS(file.path(f3tmp,"全通路.rds"))
+ecm <- sets[["REACTOME_EXTRACELLULAR_MATRIX_ORGANIZATION"]]
+syn <- fread(file.path(root,'results/FigureS3/tables/C_共同功能模块成员变化.csv'))$gene
+stopifnot(length(ec14)==14,length(ecm)==301,length(syn)==22)
+fib <- fread(file.path(fig2,"Fib_tSNE及亚群.csv.gz"))[state=="COL11A1"]
+d <- fread(file.path(fig3,"G_可评估患者.csv"))[group=="NMPR" & F3n>=20]
+stopifnot(nrow(d)==17,all(abs(d$ISG15-100*d$M4n/(d$M4n+d$Mrest))<1e-6))
+x <- readRDS(file.path(f2tmp,"Fib_raw.rds"))$x
+x <- x[,fib$cell,drop=FALSE]
+ix <- which(fib$pid%in%d$pid)
+design_pb <- sparseMatrix(i=ix,j=match(fib$pid[ix],d$pid),x=1,dims=c(nrow(fib),nrow(d)),dimnames=list(NULL,d$pid))
+pb <- as.matrix(x%*%design_pb)
+stopifnot(all(colSums(design_pb)==d$F3n))
+d[,M4z:=as.numeric(scale(rank(ISG15)))]
+ds <- model.matrix(~study+M4z,d)
+y <- DGEList(counts=pb)
+keep <- rowSums(cpm(y)>=1)>=ceiling(ncol(pb)*.30) & rowSums(y$counts)>=15
+y <- calcNormFactors(y[keep,,keep.lib.sizes=FALSE])
+v <- voom(y,ds,plot=FALSE)
+fit <- eBayes(lmFit(v,ds),robust=TRUE)
+tab <- as.data.table(topTable(fit,coef=ncol(ds),number=Inf,sort.by="none"),keep.rownames="gene")
+expect <- fread(file.path(fig3,"G_NMPR全基因逐项统计.csv"))
+stopifnot(setequal(tab$gene,expect$gene),max(abs(tab$t-expect$t[match(tab$gene,expect$gene)]))<1e-6)
+fwrite(data.table(gene=rownames(pb),pb),'tables/A_患者F3原始计数.csv.gz')
+a <- fread(file.path(fig4,"细胞匹配.csv.gz"))[contrast=="pos"]
+stopifnot(nrow(a)==1070,uniqueN(a$pid)==22,all(x["ADAM12",a$high]>0),all(x["ADAM12",a$low]==0))
+pid <- sort(unique(a$pid))
+ind <- sparseMatrix(i=seq_len(nrow(a)),j=match(a$pid,pid),x=1)
+cm <- cbind(as.matrix(x[,a$low]%*%ind),as.matrix(x[,a$high]%*%ind))
+colnames(cm)<-paste0(rep(pid,2),rep(c("_ref","_pos"),each=length(pid)))
+fwrite(data.table(gene=rownames(cm),cm),"tables/D_人F3匹配原始计数.csv.gz")
+met <- data.frame(pid=rep(pid,2),pos=rep(0:1,each=length(pid)))
+des <- model.matrix(~factor(pid)+pos,met)
+y <- DGEList(counts=cm)
+keep <- rowSums(cpm(y)>=1)>=ceiling(ncol(cm)*.30) & rowSums(y$counts)>=15
+y <- calcNormFactors(y[keep,,keep.lib.sizes=FALSE])
+vo <- voom(y,des,plot=FALSE)
+fa <- eBayes(lmFit(vo,des),robust=TRUE)
+gt <- as.data.table(topTable(fa,coef=ncol(des),n=Inf,sort.by="none",confint=TRUE),keep.rownames="gene")
+old <- fread(file.path(fig4,"F3_ADAM12配对全基因差异.csv"))
+stopifnot(setequal(old$gene,setdiff(gt$gene,"ADAM12")),max(abs(gt$t[match(old$gene,gt$gene)]-old$t))<1e-6)
+saveRDS(list(ecm=ecm,ec14=ec14,syn=syn,gt=gt,d=d,patient=v$E),"计算/F3.rds")
+print(c(n=nrow(d),m4genes=nrow(tab),F3genes=nrow(gt),N_ECM=sum(gt$gene%in%ecm)))

@@ -1,0 +1,51 @@
+if (!nzchar(Sys.getenv("LUAD_ROOT"))) stop("Set LUAD_ROOT or use pipeline.py")
+source('scripts/03_参考锁定与统计工具.R',encoding='UTF-8')
+ri=function(s){f=paste0("计算/",s,".bin");readBin(f,integer(),n=file.size(f)/4,size=4,endian='little')}
+m=fread("tables/GSE243013_CD8细胞清单.csv.gz")
+g=fread("inputs/GSE243013_genes.csv.gz")$geneSymbol
+raw=new("dgCMatrix",i=ri("gene"),x=as.numeric(ri("value")),p=ri("ptr"),Dim=as.integer(c(length(g),nrow(m))),Dimnames=list(g,m$cell))
+validObject(raw)
+stopifnot(!anyDuplicated(m$cell),!anyDuplicated(g),all(colSums(raw)==m$umi),all(diff(raw@p)==m$genes))
+m[,ITGB1:=as.numeric(raw["ITGB1",])]
+m[,main:=!grepl("MAIT|NK-like",state)]
+m[,terminal:=as.numeric(state=="CD8T_terminal_Tex_LAYN")]
+m[,CXCL13:=as.numeric(state=="CD8T_Tex_CXCL13")]
+m[,Tex:=CXCL13+terminal]
+m[,group:=ifelse(response=="NMPR","NMPR","MPR+")]
+put(m[,.(n=.N,ITGB1_detected=sum(ITGB1>0),depth=median(umi)*1.0),.(pid,group,state)],"D_所有CD8原注释与检出.csv")
+pair=function(h,scope,type){
+ if(type=="ITGB1")h[,hit:=ITGB1>0]
+ if(type=="Exhausted")h[,hit:=Tex==1]
+ tm=h[,match_depth(.SD),pid]
+ tm=tm[,if(.N>=5).SD,pid]
+ stopifnot(!anyDuplicated(c(tm$high,tm$low)),max(abs(log(tm$umiH/tm$umiL)))<=log(1.1)+1e-10)
+ put(tm,paste0('D_',scope,'_UMI配对记录.csv.gz'))
+ a=h[match(tm$high,cell)];b=h[match(tm$low,cell)]
+ stopifnot(all(a$hit),all(!b$hit),all(a$pid==b$pid),all(a$pid==tm$pid))
+ z=tm[,.(n=.N),pid]
+ z[,group:=h$group[match(pid,h$pid)]]
+ for(k in c("Tex","CXCL13","terminal")){
+  u=a[,.(x=100*mean(get(k))),pid];v=b[,.(x=100*mean(get(k))),pid]
+  set(z,j=paste0(k,"_pos"),value=u$x[match(z$pid,u$pid)])
+  set(z,j=paste0(k,"_neg"),value=v$x[match(z$pid,v$pid)])
+  set(z,j=k,value=z[[paste0(k,"_pos")]]-z[[paste0(k,"_neg")]])
+ }
+ tp=agg(raw[,tm$high],tm$pid);tn=agg(raw[,tm$low],tm$pid)
+ stopifnot(identical(colnames(tp),colnames(tn)))
+ count=cbind(tp,tn);colnames(count)=c(paste0(colnames(tp),"_pos"),paste0(colnames(tn),"_neg"))
+ outmat(count,paste0('D_',scope,"_外部配对伪汇总计数.csv.gz"))
+ scores=pair_score(count,paste0("D_",scope))
+ scores[,ITGB1logCPM:=as.numeric(Elog(count)["ITGB1",paste0(pid,'_pos')]-Elog(count)["ITGB1",paste0(pid,'_neg')])]
+ z=merge(z,scores,by="pid")
+ put(z,paste0('D_',scope,"_外部逐患者估计.csv"))
+ labs=if(type=="ITGB1")c("Tex","CXCL13","terminal","CR","RA","PDhigh","PDnoncycling") else c('CR','RA','PDhigh','PDnoncycling','ITGB1logCPM')
+ stats=paired(labs,list(All=z,NMPR=z[group=="NMPR"],MPRplus=z[group=="MPR+"]))
+ stats[,arm:=scope]
+ cat(scope,nrow(z),"patients",nrow(tm),"pairs\n")
+ print(stats[population=='All'])
+ stats
+}
+z1=pair(m[umi>=1500&main==TRUE],"Conventional","ITGB1")
+z2=pair(m[umi>=1500],"All_CD8","ITGB1")
+z3=pair(m[umi>=1500&main==TRUE],"Baseline_Tex","Exhausted")
+put(rbindlist(list(z1,z2,z3)),"D_全部预设外部状态及覆盖检验.csv")

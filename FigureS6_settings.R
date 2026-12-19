@@ -1,0 +1,41 @@
+if (!nzchar(Sys.getenv("LUAD_ROOT"))) stop("Set LUAD_ROOT or use pipeline.py")
+source("scripts/基础环境.R",encoding="UTF-8")
+pkg=fread("tables/A_保留特征和覆盖.csv")
+stopifnot(sum(pkg$common)==186L)
+sg=pkg[common==TRUE,.(gene,program,direction,weight=usedWeight)]
+exc=unique(c(fread("tables/A_排除基因.csv")$gene,pkg$gene))
+Elog=function(x)cpm(calcNormFactors(DGEList(x)),log=TRUE,prior.count=2)
+score=function(E,labels){
+ r=data.table(sample=colnames(E))
+ for(nm in unique(labels$program)){
+  s=copy(labels[program==nm&gene%in%rownames(E)])
+  stopifnot(!anyDuplicated(s$gene),min(table(s$direction))>=10)
+  s[,w:=direction/.N,direction]
+  set(r,j=nm,value=as.numeric(s$w%*%E[s$gene,,drop=FALSE]))
+ }
+ r
+}
+wil=function(x){
+ x=x[is.finite(x)];n=length(x)
+ if(n<2L)return(data.table(n=n,up=sum(x>0),med=median(x),p=NA_real_))
+ z=x[abs(x)>1e-12]
+ if(!length(z)){pv=1}else{
+  r=as.integer(2*rank(round(abs(z),10),ties.method='average'))
+  tailrank=min(sum(r[z>0]),sum(r[z<0]))
+  dp=c(1,rep(0,tailrank))
+  for(v in r)if(v<=tailrank){
+   pos=(v+1L):(tailrank+1L)
+   dp[pos]=dp[pos]+dp[pos-v]
+  }
+  pv=min(1,2*sum(dp)/2^length(z))
+ }
+ data.table(n=n,up=sum(x>0),med=median(x),lo=quantile(x,.25),hi=quantile(x,.75),p=pv)
+}
+paired=function(z,scope){
+ r=rbindlist(lapply(names(scope),function(k){
+   d=scope[[k]]
+   rbindlist(lapply(z,function(j)data.table(population=k,score=j,wil(d[[j]]))),fill=T)
+ }),fill=T)
+ r[,BH:=p.adjust(p,method="BH"),population]
+ r
+}

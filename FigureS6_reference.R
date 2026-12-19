@@ -1,0 +1,60 @@
+if (!nzchar(Sys.getenv("LUAD_ROOT"))) stop("Set LUAD_ROOT or use pipeline.py")
+source("scripts/公共设置.R",encoding="UTF-8")
+s=readLines("inputs/GSE99531_样本说明.txt",encoding="UTF-8",warn=FALSE)
+meta=data.table(gsm=sub(".+ = ","",grep("^!Sample_geo_accession",s,value=T)),title=sub(".+ = ","",grep("^!Sample_title",s,value=T)))
+meta[,donor:=sub(".*\\[(.*)\\]","\\1",title)]
+meta[,type:=sub('^PD1-([a-z]+) .*','\\1',title)]
+meta=meta[type%in%c('neg','int','high')]
+stopifnot(nrow(meta)==33L,all(table(meta$donor,meta$type)==1L))
+files=list.files("inputs/GSE99531",full.names=TRUE)
+m=lapply(meta$gsm,function(gs){
+ f=gzfile(files[startsWith(basename(files),gs)],'rt')
+ z=fread(text=readLines(f,warn=FALSE),header=TRUE)
+ close(f);stopifnot(!anyDuplicated(z$ID));z
+})
+ids=sort(Reduce(intersect,lapply(m,function(dd)dd$ID)))
+counts=sapply(m,function(d)d$RawCounts[match(ids,d$ID)])
+colnames(counts)=meta$gsm;rownames(counts)=ids
+cov=data.table(gsm=meta$gsm,n=vapply(m,nrow,integer(1)),common=length(ids),fraction=colSums(counts)/sapply(m,function(dd)sum(dd$RawCounts)))
+print(summary(cov$fraction));put(cov,"B_跨样本共同计数范围.csv")
+stopifnot(all(counts==round(counts)),min(counts)>=0)
+h=fread('inputs/human_mouse_HGNC.txt',select=c("symbol","ensembl_gene_id","status"),quote="")
+h=h[status=='Approved'&ensembl_gene_id!=''];h=h[!duplicated(ensembl_gene_id)&!duplicated(ensembl_gene_id,fromLast=TRUE)]
+sym=h$symbol[match(rownames(counts),h$ensembl_gene_id)]
+mat=counts[!is.na(sym),];rownames(mat)=sym[!is.na(sym)]
+stopifnot(!anyDuplicated(rownames(mat)),nrow(mat)>10000)
+E=Elog(counts);rownames(E)=sym
+E=E[!is.na(sym),]
+scorepd=score(E,sg)
+qq=merge(meta,scorepd,by.x="gsm",by.y="sample")
+qq[,ITGB1:=E['ITGB1',gsm]]
+put(qq,'B_分选细胞逐患者3种状态读数.csv')
+put(sg[,.(reference=.N,available=sum(gene%in%rownames(E))),.(program,direction)],'B_人源参考特征覆盖.csv')
+res=rbindlist(lapply(c("CR","RA","ITGB1"),function(k){
+ t=dcast(qq,donor~type,value.var=k)
+ rbind(data.table(label=k,comparison='high-int',wil(t$high-t$int)),data.table(label=k,comparison='int-neg',wil(t$int-t$neg)),data.table(label=k,comparison='high-neg',wil(t$high-t$neg)))
+}));res[,BH:=p.adjust(p,'BH'),comparison]
+print(res);print(qq[,.(n=.N,CR=median(CR),RA=median(RA),ITGB1=median(ITGB1)),type])
+put(res,'B_分选表型与持续刺激配对检验.csv')
+design=model.matrix(~factor(meta$donor)+factor(meta$type,levels=c("neg","int","high")))
+colnames(design)=c("Intercept",paste0("donor",2:11),"int","high")
+y=DGEList(mat);keep=rowSums(cpm(y)>=1)>=11L
+y=calcNormFactors(y[keep,,keep.lib.sizes=FALSE])
+v=voom(y,design,plot=FALSE);fit=lmFit(v,design)
+ff=eBayes(contrasts.fit(fit,makeContrasts(HI=high-int,HN=high,IN=int,levels=design)),robust=TRUE)
+de=data.table(gene=rownames(ff))
+for(i in c("HI","HN","IN")){
+ set(de,j=paste0(i,"_logFC"),value=ff$coefficients[,i]);set(de,j=paste0(i,"_t"),value=ff$t[,i]);set(de,j=paste0(i,"_P"),value=ff$p.value[,i]);set(de,j=paste0(i,"_BH"),value=p.adjust(ff$p.value[,i],"BH"))
+}
+de[,excluded:=gene%in%exc|grepl("^(MT-|RPL[0-9]|RPS[0-9])",gene)]
+de[,eligible:=!excluded&HI_BH<.05&HI_logFC*HN_logFC>0]
+de[,direction:=sign(HI_t)];setorder(de,gene)
+print(de[eligible==TRUE,.N,direction]);de[eligible==TRUE,idx:=frank(-abs(HI_t),ties.method="first"),direction]
+de[,selected:=!is.na(idx)&idx<=50L]
+put(de,'C_分选PD1高相对中表达全部基因.csv.gz')
+pd=de[selected==TRUE][order(direction,idx)]
+pd[,program:="PDhigh"];pd[,weight:=direction/.N,direction]
+stopifnot(!any(pd$gene%in%exc))
+put(pd,'C_独立肺癌PD1高表达特征权重.csv')
+print(pd[,.(n=.N,genes=paste(head(gene,10),collapse=' ')),direction])
+outmat(mat,'B_人肺癌分选原始计数_已映射基因.csv.gz')
